@@ -4,7 +4,7 @@
 #   1. From your computer, copy the secrets next to the code on the server:
 #        scp .env config.yaml ubuntu@<server-ip>:~/
 #   2. On the server:
-#        curl -fsSL https://raw.githubusercontent.com/ShakedN/AI_Secretary/main/deploy/setup.sh -o setup.sh
+#        curl -fsSL https://raw.githubusercontent.com/afek123/AI_Secretary/main/deploy/setup.sh -o setup.sh
 #        bash setup.sh <server-ip>
 #
 # Uses <ip>.sslip.io as the domain (free, no signup) unless you pass a real one.
@@ -12,7 +12,7 @@ set -euo pipefail
 
 ARG="${1:?usage: bash setup.sh <server-ip or domain>}"
 if [[ "$ARG" =~ ^[0-9.]+$ ]]; then DOMAIN="${ARG//./-}.sslip.io"; else DOMAIN="$ARG"; fi
-REPO="https://github.com/ShakedN/AI_Secretary.git"
+REPO="https://github.com/afek123/AI_Secretary.git"
 DIR="$HOME/AI_Secretary"
 
 echo "==> Docker"

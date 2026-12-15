@@ -1,100 +1,125 @@
 # Law Office AI Secretary
 
-When nobody at the office answers, the call is forwarded to an AI assistant that talks with the caller
-in natural Hebrew, takes a message, and emails it to the lawyer they asked for.
+When nobody at the office answers, the call is forwarded to "Noa", an AI assistant that talks with the
+caller in natural Hebrew, takes a message, and emails a structured summary to the lawyer they asked for.
+It runs 24/7 and answers real callers.
 
-## How it works
+**Stack:** Python 3.12, FastAPI, asyncio, Twilio Media Streams, Azure Speech (recognition and the
+Hila neural voice), Gemini 3.5 Flash-Lite (Claude also supported), SQLite, Docker Compose, Caddy, Oracle Cloud.
+
+## How a call works
 
 ```
-office line, no answer after N rings ──forward──▶ Twilio number
-  POST /voice/incoming   → <Gather> speech recognition (he-IL) + <Say> greeting
-  POST /voice/gather     → each caller utterance → the LLM → <Say> reply, listen again
-  POST /voice/status     → call ended (also when the caller just hangs up)
-  call ends              → the LLM writes a structured summary → SQLite + email to the lawyer
+caller ──▶ office line, no answer ──forward──▶ Twilio number
+  POST /voice/incoming   signature check → TwiML: open a media stream (one-time token)
+  WS   /media            the live call (app/stream.py):
+         caller audio (8 kHz mu-law) ──▶ Azure speech recognition ──▶ text + confidence
+         text ──▶ LLM, streamed token by token ──▶ each finished sentence ──▶ Azure TTS ──▶ caller
+  call ends              transcript ──▶ LLM structured summary ──▶ email to the lawyer + SQLite
 ```
 
-Calls use Twilio `<Gather>` (`VOICE_MODE=gather`) because ConversationRelay, Twilio's streaming
-alternative, rejects Hebrew speech recognition (error 64101). The ConversationRelay path
-(`VOICE_MODE=relay`, `app/relay.py`) is kept for languages it supports.
+- **Fast replies.** Nothing waits for the whole answer: the LLM streams, every finished sentence is
+  voiced in parallel while the next one is written, and playback starts once about a second of audio
+  is ready. The greeting is synthesized at startup. She starts answering about a second after the
+  caller stops talking.
+- **Talking over her.** Recognized words (not line noise, and not the echo of her own voice) stop
+  playback at once. Because the server sends the audio itself, it knows exactly how much the caller
+  heard, and the model is told what was cut so it doesn't mistake the interruption for an answer.
+- **Guardrails around the model.** She hangs up through an `end_call` tool, but the code blocks it
+  until the caller's name is known, and ignores it when her reply ends in a question. A name is only
+  recorded if the caller actually said it. Phone numbers are validated (Israeli formats) before a
+  "yes" counts as confirmation. Text after her goodbye is dropped, and stray Arabic letters from the
+  model are mapped back to Hebrew.
+- **Silence and limits.** After 6 seconds of silence she repeats her last question; after two more she
+  says goodbye. Callers can type a number on the keypad and finish with `#`. Every call ends by 6 minutes.
 
-Phone numbers are the hardest thing to recognize from speech, so the assistant offers to call back
-the caller ID, is told when recognition confidence is low, and callers can type a number on the
-keypad followed by `#`.
+## Project layout
 
-The LLM is Gemini or Claude, chosen with `LLM_PROVIDER` in `.env` (`app/llm.py`).
-**Gemini's free tier lets Google use the data you send**, so use it only for testing with
-made-up details. Real client calls need a paid tier (Gemini paid or Claude).
+| Path | What it does |
+| --- | --- |
+| `app/main.py` | FastAPI app: Twilio webhooks, the `/media` WebSocket, after-call processing |
+| `app/stream.py` | One live call over Media Streams: listening, speaking, interruptions, silence, time limit |
+| `app/stt.py` | Azure streaming speech recognition (partial and final results, confidence, phrase list) |
+| `app/tts.py` | Azure text-to-speech: SSML, pronunciation dictionary, audio cache |
+| `app/agent/prompt.py` | The system prompt: who she is, what the lawyer needs, what she must not do |
+| `app/agent/conversation.py` | Conversation history, streamed replies, tool calls, hang-up and name rules |
+| `app/llm.py` | One interface over Gemini and Claude; switch with `LLM_PROVIDER` |
+| `app/agent/summary.py` | Transcript → structured summary (JSON schema) |
+| `app/notify.py`, `app/db.py` | The email to the lawyer and the SQLite call log |
+| `app/text.py`, `app/vocabulary.py` | Sentence splitting, cleanup for speech, phone validation, words recognition should expect |
+| `app/relay.py`, `app/static/test.html` | ConversationRelay mode and a local browser test page |
+| `scripts/` | `chat.py` (talk to her in the terminal), `say.py` (hear a line), `twilio_number.py` (point the number at the server) |
+| `deploy/` | Docker Compose with Caddy (automatic HTTPS), one-time setup and update scripts |
+| `tests/` | pytest suite with a fake LLM and an injectable clock |
 
-- `app/agent/prompt.py`: who the assistant is and what the lawyer needs afterwards. It is short on
-  purpose, with no script and no question order, so the model runs the conversation itself.
-- `app/agent/conversation.py`: conversation history, streaming replies, interruptions, the `end_call` tool.
-- `app/main.py`: Twilio webhooks (the Gather call flow) and the test page.
-- `app/relay.py`: the ConversationRelay WebSocket protocol (`VOICE_MODE=relay`).
-- `app/agent/summary.py`: transcript → structured message (name, number, lawyer, topic, urgency…).
-- `app/notify.py`, `app/db.py`: email and the call log.
-- `config.yaml`: office name, lawyers and emails, practice areas. It is git-ignored;
-  `config.example.yaml` is the template.
+Office details (lawyers, emails, hours, greeting, pronunciation fixes) live in `config.yaml` and secrets in
+`.env`. Both are git-ignored; `config.example.yaml` and `.env.example` are the templates.
+
+### Call modes
+
+`VOICE_MODE=stream` is the one in production. Two earlier modes are kept in the code:
+
+- `gather`: Twilio's `<Gather>` recognizes each sentence and the reply is played from an mp3, turn by
+  turn. It works in Hebrew but is slower and can't be interrupted.
+- `relay`: Twilio ConversationRelay. Simplest, but it rejects Hebrew speech recognition (error 64101).
+  The browser test page uses this protocol.
 
 ## Setup
 
 ```bash
 py -3.12 -m venv .venv
 .venv/Scripts/python -m pip install -r requirements-dev.txt
-cp .env.example .env          # fill in the keys
+cp .env.example .env                  # fill in the keys
+cp config.example.yaml config.yaml    # fill in the office details
 ```
 
-Get a Gemini key at https://aistudio.google.com/apikey and put it in `GEMINI_API_KEY`.
-To switch to Claude later, set `LLM_PROVIDER=anthropic` and `ANTHROPIC_API_KEY`.
+You need:
+- A Gemini API key (https://aistudio.google.com/apikey). Use a paid tier for real calls, because the
+  free tier lets Google use the data. Claude works too: `LLM_PROVIDER=anthropic`.
+- An Azure Speech resource (key and region).
+- A Twilio account with a voice number.
+- An SMTP account for the emails (for Gmail, an app password).
 
-Copy `config.example.yaml` to `config.yaml` and put the real office details there. `config.yaml` is
-git-ignored, so lawyers' names and emails never reach GitHub. On the server you create it by hand.
-
-### 1. Try it in the terminal (no phone needed)
+### Try it without a phone
 
 ```bash
-.venv/Scripts/python -m scripts.chat
+.venv/Scripts/python -m scripts.chat                  # chat in the terminal; prints the email at the end
+.venv/Scripts/python -m scripts.say "שלום, מדברת נועה"  # hear a line in the Azure voice
 ```
 
-Same prompt and model as a real call. At the end it prints the email the lawyer would get.
-This is the fastest way to tune how she talks.
+### A real call from your computer
 
-### 2. A real phone call
+```bash
+.venv/Scripts/python -m uvicorn app.main:app --port 8000
+ngrok http 8000          # put the https URL in PUBLIC_BASE_URL and restart
+.venv/Scripts/python -m scripts.twilio_number secretary
+```
 
-1. Buy a Twilio number with voice. In the Twilio Console, accept the ConversationRelay /
-   AI features terms, since ConversationRelay won't connect until they are accepted.
-2. Run the server and expose it:
-   ```bash
-   .venv/Scripts/python -m uvicorn app.main:app --port 8000
-   ngrok http 8000
-   ```
-   Put the ngrok https URL in `PUBLIC_BASE_URL` in `.env` and restart.
-3. Point the number at the server: `.venv/Scripts/python -m scripts.twilio_number secretary`
-   (or `samples` to hear every Hebrew voice and pick one for `TTS_VOICE`).
-4. Call the Twilio number and talk to her.
-5. Try a few Hebrew voices (`TTS_PROVIDER` / `TTS_VOICE`) and keep the one that sounds most natural.
+Then call the Twilio number.
 
-### 3. Go live
+## Running in the cloud
 
-Ask the office's phone provider to change the "forward on no answer" target from the current answering
-service to the Twilio number. Run them side by side for a while first.
+Production runs on a small Linux VM (Oracle Cloud's free ARM tier) with Docker Compose: the app,
+plus Caddy in front for HTTPS. The domain is `<ip>.sslip.io`, which needs no signup.
 
-## Running in the cloud (24/7)
+```bash
+# once, from your computer: copy the secrets next to the code
+scp .env config.yaml ubuntu@<server-ip>:~/
+# once, on the server
+curl -fsSL https://raw.githubusercontent.com/afek123/AI_Secretary/main/deploy/setup.sh -o setup.sh
+bash setup.sh <server-ip>
+# every update, on the server
+bash ~/AI_Secretary/deploy/update.sh
+```
 
-Real calls need a server that is always on, not a laptop. The repo is ready for
-[Render](https://render.com) (Docker + `render.yaml`), and the Dockerfile also works on Railway, Fly.io or Cloud Run.
-
-1. Push this folder to a **private** GitHub repo (`.env` is git-ignored and never uploaded).
-2. Render → New → Blueprint → choose the repo. It reads `render.yaml`, which sets an always-on plan,
-   the Frankfurt region, a 1 GB disk for the call log at `/data`, and a health check.
-3. Fill in the secrets it asks for (the same values as in your `.env`).
-4. After the deploy, open `https://<your-app>.onrender.com/health`. It should say `"llm": "gemini"`.
-5. In Twilio, set the number's "A call comes in" webhook to `https://<your-app>.onrender.com/voice/incoming`.
-   `PUBLIC_BASE_URL` is filled in automatically on Render.
+Then check `https://<server-ip with dashes>.sslip.io/health` and point the Twilio number at it with
+`scripts.twilio_number`. The call log lives in a Docker volume, so it survives updates.
+`render.yaml` is an alternative for hosting on Render.
 
 Before real clients call:
-- Set `TWILIO_AUTH_TOKEN` so only Twilio can start conversations.
-- Remove `EMAIL_TO_OVERRIDE` so messages go to the lawyers in `config.yaml`.
-- Use a paid LLM tier (see the note at the top).
+- Set `TWILIO_AUTH_TOKEN` so only Twilio can start calls.
+- Remove `EMAIL_TO_OVERRIDE` so messages reach the lawyers.
+- Use a paid LLM tier.
 
 ## Tests
 
@@ -102,8 +127,17 @@ Before real clients call:
 .venv/Scripts/python -m pytest -q
 ```
 
+The tests cover:
+- The conversation rules.
+- The live-call timing (interruptions, echo, silence, the time limit), run with a controllable clock.
+- The summary and email.
+- The webhooks.
+
+Many of them reproduce problems found on real calls.
+
 ## Notes
 
-- The opening line says she's a digital assistant. Callers should know they're talking to an AI.
-- Transcripts are stored in `data/calls.db` and sent by email. This is client-confidential material,
-  so keep the server and mailbox access tight.
+- The greeting says she is a digital assistant. Callers should know they are talking to an AI.
+- Transcripts, recordings and summaries are client-confidential. They are stored on the server, in
+  Twilio and in email, so keep access to all three tight.
+- Developed with AI-assisted coding (Claude Code).
