@@ -50,6 +50,20 @@ _REFUSALS = ("לא רוצה", "לא מעוניין", "לא מעוניינת", "�
              "לא חשוב", "לא משנה", "לא אגיד", "לא אמסור", "אין צורך", "לא צריך")
 
 
+# A recorded message (a robocall, an ad) plays in a loop: the same long lines come back
+# word for word, which a person never does. A political recording on a real call kept
+# her going for five minutes, asking it for a name.
+_WORDS = re.compile(r"[א-תa-zA-Z]+")  # no digits: a number typed twice is not a recording
+_BRACKETED = re.compile(r"\[[^\]]*\]")
+RECORDING_MIN_WORDS = 10  # short lines ("כן", a name, "my name is X, my number is...") are repeated by people too
+RECORDING_OVERLAP = 0.8   # share of a line's words already heard earlier in the call
+# Long lines heard again, in a row, before deciding it's a recording: a loop repeats line
+# after line, a person says something new in between. She asks for a name at most three
+# times, so a caller saying the same sentence three times gives only two repeats.
+RECORDING_REPEATS = 3
+RECORDING_GOODBYE = "נראה שזו הודעה מוקלטת, אז אני מסיימת את השיחה. להתראות."
+
+
 def name_in(text: str) -> str:
     m = _NAME_RE.search(text)
     if not m:
@@ -119,6 +133,9 @@ class Conversation:
     name_refused: bool = False
     blocked_hangups: int = 0
     callback_confirmed: bool = False
+    is_recording: bool = False  # the "caller" is a recorded message, not a person
+    _heard_words: set[str] = field(default_factory=set)
+    _repeated_lines: int = 0
     # System notes for her next turn ("the caller talked over you…"). They go on
     # the caller's side: notes inside her own past turns get imitated and read aloud.
     _notes: list[str] = field(default_factory=list)
@@ -131,7 +148,20 @@ class Conversation:
     def add_note(self, note: str) -> None:
         self._notes.append(note)
 
+    def _check_for_recording(self, text: str) -> None:
+        words = _WORDS.findall(_BRACKETED.sub("", text))  # the caller's own words, not our notes
+        if len(words) >= RECORDING_MIN_WORDS:
+            if sum(w in self._heard_words for w in words) / len(words) >= RECORDING_OVERLAP:
+                self._repeated_lines += 1
+            else:
+                self._repeated_lines = 0  # something new: a person talking
+            if self._repeated_lines >= RECORDING_REPEATS and not self.is_recording:
+                self.is_recording = True
+                logger.info("the caller is a recorded message: the same long lines keep coming back")
+        self._heard_words.update(words)
+
     def add_caller(self, text: str) -> None:
+        self._check_for_recording(text)
         last_assistant = next((t.text for t in reversed(self.turns) if t.role == "assistant"), "")
         said_yes = any(w in text for w in _YES)
         # A digit lost in recognition ("054123456") would reach the lawyer as a number
@@ -274,6 +304,12 @@ class Conversation:
         """Stream the next spoken reply. Records it in history once fully
         generated; if the caller interrupts, the task is cancelled and
         mark_interrupted() records what was actually heard instead."""
+        if self.is_recording:
+            # Nobody is listening, so there's no name to ask for: say goodbye and hang up.
+            self.ended = True
+            yield RECORDING_GOODBYE
+            self.turns.append(Turn("assistant", RECORDING_GOODBYE))
+            return
         parts: list[str] = []
         hang_up = False
         notes = _NoteFilter()

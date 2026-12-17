@@ -388,3 +388,32 @@ def test_hello_over_the_greeting_is_just_hello(office):
     s, sent = asyncio.run(scenario())
     assert "clear" not in kinds(sent)
     assert s._pending == [] and s._speaking is not None and s._speaking.is_greeting
+
+
+def test_a_recording_talking_over_her_goodbye_does_not_stop_the_hang_up(office):
+    # Real call: a robocall cut off every line she started, for five minutes.
+    from app.agent.conversation import RECORDING_GOODBYE
+
+    from .test_conversation import AD
+
+    async def scenario():
+        s, sent, clock = make(office, FakeLLM([(["איך אוכל לעזור?"], False)] * 4))
+        await s.handle(START)
+        await finish_speaking(s, clock)
+        for line in AD * 3:  # the recording comes round again, and again
+            await s.on_final(line)
+            await s._reply_task
+            if s.conversation.is_recording:
+                break  # the goodbye is playing
+            await finish_speaking(s, clock)
+        sent.clear()
+        clock.t = s._speaking.segments[0].start + 0.2
+        await s.on_partial(AD[0])
+        await s.on_final(AD[0])
+        await finish_speaking(s, clock)
+        return s, sent
+
+    s, sent = asyncio.run(scenario())
+    assert s.conversation.turns[-1].text == RECORDING_GOODBYE
+    assert "clear" not in kinds(sent)
+    assert s.closed

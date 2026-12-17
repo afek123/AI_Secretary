@@ -1,6 +1,6 @@
 import asyncio
 
-from app.agent.conversation import DEFAULT_GOODBYE, ERROR_REPLY, FALLBACK_REPLY, Conversation
+from app.agent.conversation import DEFAULT_GOODBYE, ERROR_REPLY, FALLBACK_REPLY, RECORDING_GOODBYE, Conversation
 from app.agent.prompt import build_system_prompt
 
 from .conftest import FakeLLM
@@ -432,3 +432,32 @@ def test_a_greeting_word_at_the_start_does_not_end_the_reply(office):
     conv.add_caller("שלום")
     assert run(collect(conv)) == "שבוע טוב! במה אוכל לעזור?"
     assert not conv.ended
+
+
+# A recorded ad, the way a robocall plays it: the same lines, round and round.
+AD = ["מבצע מיוחד רק השבוע הנחה של חמישים אחוז על כל המזרנים בחנויות שלנו",
+      "הגיעו עכשיו לסניף הקרוב או הקישו אחת כדי לשמוע פרטים נוספים מנציג"]
+
+
+def test_a_recorded_message_playing_in_a_loop_is_hung_up_on(office):
+    # Real call: a robocall kept her going for five minutes, asking a recording for a name.
+    llm = FakeLLM()  # never asked: there's nobody to talk to
+    conv = Conversation(office=office, llm=llm)
+    for line in AD + AD + ["כן"]:  # a short line doesn't break the loop
+        conv.add_caller(line)
+    assert not conv.is_recording  # two lines came back: a person may repeat themselves
+    conv.add_caller("[הערת מערכת: המתקשר דיבר מעלייך] " + AD[0] + " [זיהוי לא בטוח]")
+    assert conv.is_recording
+    assert run(collect(conv)) == RECORDING_GOODBYE
+    assert conv.ended and not llm.stream_calls
+
+
+def test_a_person_repeating_themselves_is_not_a_recording(office):
+    conv = Conversation(office=office, llm=FakeLLM())
+    request = "אני צריך עורך דין בשביל חוזה מכר לדירה שלי ברחוב הרצל"
+    # She didn't catch the name and asked three times; each time the caller said it all again.
+    details = "השם שלי הוא דני כהן ואני מתקשר מנס ציונה, המספר שלי הוא 054 123 4567"
+    typed = "(הקשתי במקלדת) 0 5 4 1 2 3 4 5 6 7"
+    for line in [request, request, details, details, details, typed, typed, "כן", "כן"]:
+        conv.add_caller(line)
+    assert not conv.is_recording

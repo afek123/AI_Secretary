@@ -241,8 +241,13 @@ class CallStream:
         self._recent_said = [(end, t) for end, t in self._recent_said if self._clock() - end <= ECHO_TAIL]
         self._recent_said.append((max(self._clock(), self._play_cursor), u.text))
 
+    def _ignoring_caller(self) -> bool:
+        # Past the time limit, or a recorded message playing: only her goodbye is left,
+        # and the recording talking over it mustn't stop the hang-up.
+        return self._time_up or (self.conversation is not None and self.conversation.is_recording)
+
     async def on_partial(self, text: str) -> None:
-        if not text.strip() or self._time_up:
+        if not text.strip() or self._ignoring_caller():
             return
         # Restart the clock rather than stop it: Azure sometimes never finishes a short
         # word ("כן" heard as a partial, no final) and the line went dead for 28 s.
@@ -258,7 +263,7 @@ class CallStream:
 
     async def on_final(self, text: str, confidence: float = 1.0) -> None:
         text = text.strip()
-        if not text or self._time_up:
+        if not text or self._ignoring_caller():
             return
         talking = self._playing() or bool(self._recent_said and self._clock() - self._recent_said[-1][0] <= ECHO_TAIL)
         if talking and self._is_echo(text):
